@@ -11,9 +11,12 @@ from pytau.changepoint_model import (
     AllTastePoissonVarsigFixed,
     CategoricalChangepoint2D,
     ChangepointModel,
+    DirichletMixtureChangepoint1D,
+    GaussianChangepoint1D,
     GaussianChangepointMean2D,
     GaussianChangepointMeanDirichlet,
     GaussianChangepointMeanVar2D,
+    GaussianMixtureChangepoint1D,
     PoissonChangepoint1D,
     RandomWalkChangepointMeanVar1D,
     RandomWalkChangepointParticipation1D,
@@ -197,6 +200,34 @@ def test_poisson_changepoint_1d():
     # Test that it raises error for non-1D data
     with pytest.raises(ValueError):
         PoissonChangepoint1D(np.random.poisson(2, (10, 100)), 3)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "model_class,kwargs,rv_names",
+    [
+        (GaussianChangepoint1D, {}, ["mu", "sigma"]),
+        (GaussianMixtureChangepoint1D, {
+         "n_components": 2}, ["mu", "sigma", "w"]),
+        (DirichletMixtureChangepoint1D, {
+         "max_components": 3}, ["mu", "w", "beta"]),
+    ],
+)
+def test_static_emission_changepoint_1d(model_class, kwargs, rv_names):
+    """Static-emission 1D models build and expose per-trial log density."""
+    test_data = gen_test_array(100, n_states=3, type="normal")
+    model_obj = model_class(test_data, 3, **kwargs)
+    assert model_obj.data_array.ndim == 1
+    model = model_obj.generate_model()
+    names = [v.name for v in model.unobserved_RVs]
+    for name in ["tau", "logp_t"] + rv_names:
+        assert name in names
+    assert model.compile_logp()(model.initial_point()) is not None
+
+
+def test_static_emission_rejects_non_1d():
+    with pytest.raises(ValueError):
+        GaussianChangepoint1D(np.zeros((3, 10)), 2)
 
 
 def test_module_import():

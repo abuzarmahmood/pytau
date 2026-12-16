@@ -13,6 +13,7 @@ PyTau provides a comprehensive suite of changepoint detection models designed fo
 | Categorical behavioral data | `CategoricalChangepoint2D` |
 | Unknown state number | `*Dirichlet` models |
 | Drifting/non-stationary 1D signal | `RandomWalkChangepointMeanVar1D` |
+| Stationary, possibly multimodal 1D signal (e.g. log latency) | `GaussianMixtureChangepoint1D` / `DirichletMixtureChangepoint1D` |
 | Behavioral signal with intermittent non-participation/missing data | `RandomWalkChangepointParticipation1D` |
 | Behavioral signal with intermittent non-participation/missing data and unknown state count | `RandomWalkChangepointParticipationDirichlet` |
 
@@ -230,6 +231,24 @@ Random walk models treat the observed data itself as a cumulative process (`x_t 
 
 **Known Issues**:
 - NUTS sampling on this model has been observed to be substantially slower than on the other Dirichlet-process models in this module, likely due to the combination of a per-timestep mixture likelihood and a per-timestep latent random walk path (both scale with data length). Budget for longer wall-clock time than the fixed-`n_states` ADVI-based model, especially at larger `max_states`/data lengths.
+
+## Static-Emission Models
+
+1D changepoint models whose emission is a *static* distribution inside each state (no random walk). Same sorted-Beta changepoints and soft sigmoid state weights as the other 1D models; the likelihood is `p(x_t) = sum_s W[s, t] f_s(x_t)`, so `train_mask` can hold trials out and per-trial `logp_t` is stored for every draw. Standardise the data first.
+
+### GaussianChangepoint1D
+- **Data**: 1D `(trials,)`
+- **Emission**: `N(mu_s, sigma_s)` per state
+
+### GaussianMixtureChangepoint1D
+- **Data**: 1D `(trials,)`
+- **Emission**: each state has its own `n_components`-Gaussian mixture
+
+### DirichletMixtureChangepoint1D
+- **Data**: 1D `(trials,)`
+- **Emission**: `max_components` Gaussians shared by all states; state weights `~ Dirichlet(alpha * beta)` with `beta` a stick-breaking draw (truncated hierarchical Dirichlet process)
+
+Optional keyword arguments on all three: `train_mask`, `tau_init`, `min_seg`, `cat` / `n_cat` / `cat_shared` (per-trial categorical outcome emission), `censor` / `cut_cens`, `truncate`, `report_class`.
 
 ## Categorical Models
 
