@@ -13,6 +13,7 @@ import numpy as np
 ########################################
 import pymc as pm
 import pytensor.tensor as tt
+from pymc.distributions.transforms import ordered
 from pymc.variational.callbacks import CheckParametersConvergence
 from tqdm import tqdm
 
@@ -2055,6 +2056,7 @@ def run_all_tests():
     test_data_2d = gen_test_array((10, 100), n_states=3, type="normal")
     test_data_3d = gen_test_array((5, 10, 100), n_states=3, type="poisson")
     test_data_4d = gen_test_array((2, 5, 10, 100), n_states=3, type="poisson")
+    test_data_static = gen_test_array(100, n_states=3, type="normal")
     test_data_random_walk = gen_random_walk_test_array(100, n_states=3)
     test_data_participation, _ = gen_random_walk_participation_test_array(
         150, n_states=3)
@@ -2062,6 +2064,9 @@ def run_all_tests():
     # Test each model class
     models_to_test = [
         PoissonChangepoint1D(test_data_1d, 3),
+        GaussianChangepoint1D(test_data_static, 3),
+        GaussianMixtureChangepoint1D(test_data_static, 3, n_components=2),
+        DirichletMixtureChangepoint1D(test_data_static, 3, max_components=3),
         RandomWalkChangepointMeanVar1D(test_data_random_walk, 3),
         RandomWalkChangepointParticipation1D(test_data_participation, 3),
         RandomWalkChangepointParticipationDirichlet(
@@ -2686,6 +2691,255 @@ def random_walk_changepoint_participation_dirichlet(data_array, max_states=10, *
     model_class = RandomWalkChangepointParticipationDirichlet(
         data_array, max_states, **kwargs)
     return model_class.generate_model()
+
+
+############################################################
+# 1D Static-Emission Changepoint Models
+############################################################
+# Same changepoint machinery as the other 1D models (sorted Beta changepoints,
+# soft sigmoid state weights W[s, t]); the emission is a STATIC distribution
+# inside each state (no random walk):
+#   GaussianChangepoint1D          state s emits N(mu_s, sigma_s)
+#   GaussianMixtureChangepoint1D   state s emits its own M-component mixture
+#   DirichletMixtureChangepoint1D  M_max components shared by all states,
+#                                  state weights ~ Dirichlet(alpha * beta),
+#                                  beta ~ stick-breaking (truncated HDP)
+# All share p(x_t) = sum_s W[s, t] f_s(x_t), written as a Potential so a
+# `train_mask` can hold trials out of the fit and the per-trial log density
+# `logp_t` is stored for every draw. Data should be standardised by the caller.
+
+
+def _normal_logpdf(x, mu, sigma):
+    return -0.5 * np.log(2 * np.pi) - tt.log(sigma) - 0.5 * ((x - mu) / sigma) ** 2
+
+
+def _normal_cdf(c, mu, sigma):
+    return 0.5 * tt.erfc(-(c - mu) / (sigma * np.sqrt(2.0)))
+
+
+def _normal_sf(c, mu, sigma):
+    return 0.5 * tt.erfc((c - mu) / (sigma * np.sqrt(2.0)))
+
+
+def _state_weights(n_states, length, tau_init=None):
+    """Soft changepoint weights W (n_states x length) and tau (n_states - 1), as in pytau's 1D models."""
+    idx = np.arange(length)
+    if n_states == 1:
+        return np.ones((1, length)), None
+    a_tau = pm.HalfCauchy("a_tau", 3.0, shape=n_states - 1)
+    b_tau = pm.HalfCauchy("b_tau", 3.0, shape=n_states - 1)
+    tau_latent = pm.Beta("tau_latent", a_tau, b_tau, initval=np.linspace(0, 1, n_states + 1)[
+                         1:-1] if tau_init is None else np.clip(np.sort(tau_init), 0.01, 0.99), shape=n_states - 1).sort(axis=-1)
+    tau = pm.Deterministic(
+        "tau", idx.min() + (idx.max() - idx.min()) * tau_latent)
+    w = tt.math.sigmoid(idx[np.newaxis, :] - tau[:, np.newaxis])
+    w = tt.concatenate([np.ones((1, length)), w], axis=0)
+    inv = tt.concatenate([1 - w[1:], np.ones((1, length))], axis=0)
+    return w * inv, tau
+
+
+class _StaticEmissionChangepoint1D(ChangepointModel):
+    def __init__(self, data_array, n_states, train_mask=None, tau_init=None, min_seg=0.0, react=None, react_mode="none", cat=None, n_cat=2, cat_shared=False,
+                 timing_mask=None, censor=None, cut_react=None, cut_cens=None, report_class=False, truncate=False, **kwargs):
+        """censor: optional 0/1 array, 1 = the trial's lick time is right-censored at `cut_cens` (no lick: contributes the state's survival function P(T > cut_cens)); cut_react / cut_cens: reaction (0.5 s) and censoring (30 s)
+        boundaries in the data's (standardised log-time) units; report_class stores per-trial class masses (reaction / valid / no-lick) implied by the emission; truncate: timing density of every timed trial is renormalised to T <= cut_cens
+        (f(x) / F(cut_cens)), i.e. timing is only observed on licked trials (combine with cat for a free per-state no-lick rate).
+        tau_init: optional changepoint positions as FRACTIONS of the series (n_states - 1 values) used as ADVI start; min_seg: if > 0, a soft prior
+        (-0.5 * (relu(min_seg - gap) / 5)^2 per segment, gap in trials) discouraging segments shorter than min_seg trials.
+        react: optional 0/1 array, 1 = reaction lick (first lick <= 0.5 s) on that trial; the timing density is only counted on non-reaction trials (data_array is a
+        placeholder on reaction trials).  react_mode: 'none' = reaction trials carry no information (timing-only model on the full trial axis); 'shared' = each trial
+        also emits its reaction indicator ~ Bernoulli(rho) with ONE rho for all states (control: reaction information, not state-specific); 'state' = rho_s per state."""
+        super().__init__(**kwargs)
+        self.tau_init, self.min_seg = tau_init, float(min_seg)
+        self.data_array = np.asarray(data_array, dtype=float)
+        if self.data_array.ndim != 1:
+            raise ValueError("data_array must be 1-dimensional")
+        check_data_quality(self.data_array, "data_array")
+        self.n_states = int(n_states)
+        self.train_mask = np.ones(len(
+            self.data_array)) if train_mask is None else np.asarray(train_mask, dtype=float)
+        self.react = np.zeros(len(self.data_array)) if react is None else np.asarray(
+            react, dtype=float)
+        self.time_mask = 1.0 - self.react
+        # general trial-outcome emission (overrides react_mode): cat = int array, category of every trial (0..n_cat-1; -1 = the trial's outcome carries no information),
+        # emitted as Categorical(pi_s) with state-specific pi_s (cat_shared=False) or one pi for all states (True); timing_mask = 1 where the timing density counts.
+        self.cat = None if cat is None else np.asarray(cat, dtype=int)
+        self.n_cat, self.cat_shared = int(n_cat), bool(cat_shared)
+        if timing_mask is not None:
+            self.time_mask = np.asarray(timing_mask, dtype=float)
+        self.censor = None if censor is None else np.asarray(
+            censor, dtype=float)
+        self.cut_react, self.cut_cens, self.report_class, self.truncate = cut_react, cut_cens, bool(
+            report_class), bool(truncate)
+        # timing data only (used for initialisation)
+        self.data_valid = self.data_array[self.time_mask > 0]
+        if react_mode not in ("none", "shared", "state"):
+            raise ValueError(react_mode)
+        self.react_mode = react_mode
+
+    def _emission_logp(self, x):
+        """(n_states, length) log density of each trial under each state's emission; defines the emission variables."""
+        raise NotImplementedError
+
+    def generate_model(self):
+        x = self.data_array
+        with pm.Model() as model:
+            W, tau = _state_weights(self.n_states, len(x), self.tau_init)
+            if tau is not None and self.min_seg > 0:
+                gaps = tt.extra_ops.diff(tt.concatenate(
+                    [tt.zeros(1), tau, tt.ones(1) * (len(x) - 1)]))
+                pm.Potential(
+                    "min_seg_prior", -0.5 * tt.sum((tt.maximum(self.min_seg - gaps, 0.0) / 5.0) ** 2))
+            # S x T; reaction trials carry no timing density
+            logf = self._emission_logp(
+                x[np.newaxis, :]) * self.time_mask[np.newaxis, :]
+            # no-lick trials: right-censored at cut_cens, likelihood = state survival function
+            if self.censor is not None:
+                logf = logf + \
+                    tt.log(self._sf_fn(self.cut_cens) +
+                           1e-30)[:, None] * self.censor[None, :]
+            # timing observed only if T <= cut_cens
+            if self.truncate:
+                logf = logf - \
+                    tt.log(self._cdf_fn(self.cut_cens) +
+                           1e-30)[:, None] * self.time_mask[None, :]
+            if self.cat is not None:
+                T, K = len(x), self.n_cat
+                Y = np.zeros((K, T))
+                Y[self.cat[self.cat >= 0], np.nonzero(self.cat >= 0)[0]] = 1.0
+                if self.cat_shared:
+                    logpi = tt.log(pm.Dirichlet("pi", a=np.ones(K)))[None, :]
+                else:
+                    pi_var = pm.Dirichlet("pi", a=np.ones(
+                        K), shape=(self.n_states, K))
+                    logpi = tt.log(pi_var)
+                # (S or 1) x T
+                logr = tt.dot(logpi, Y)
+            elif self.react_mode == "none":
+                logr = np.zeros((1, len(x)))
+            else:
+                if self.react_mode == "state":
+                    rho = pm.Beta("rho", 1.0, 1.0, shape=self.n_states)[
+                        :, None]
+                else:
+                    rho = pm.Beta("rho", 1.0, 1.0)
+                # (S or 1) x T
+                logr = self.react[None, :] * \
+                    tt.log(rho) + \
+                    (1.0 - self.react[None, :]) * tt.log(1.0 - rho)
+            # emission-implied class masses (valid, reaction, no lick) per state and per trial
+            if self.report_class:
+                cr, cc = self._cdf_fn(
+                    self.cut_react), self._cdf_fn(self.cut_cens)
+                # hurdle: P(lick | s) = pi_s[0]; timing density truncated at cut_cens
+                if self.truncate and self.cat is not None and not self.cat_shared:
+                    cls_s = tt.stack(
+                        [pi_var[:, 0] * (cc - cr) / cc, pi_var[:, 0] * cr / cc, pi_var[:, 1]], axis=1)
+                else:
+                    cls_s = tt.stack([cc - cr, cr, 1.0 - cc], axis=1)
+                pm.Deterministic("cls_s", cls_s)
+                pm.Deterministic("m_valid_t", tt.sum(
+                    W * cls_s[:, 0][:, None], axis=0))
+                pm.Deterministic("m_react_t", tt.sum(
+                    W * cls_s[:, 1][:, None], axis=0))
+                pm.Deterministic("m_nolick_t", tt.sum(
+                    W * cls_s[:, 2][:, None], axis=0))
+            logWr = tt.log(W + 1e-300) + logr
+            # T: joint log density of (reaction indicator, timing)
+            logp_t = pm.math.logsumexp(logWr + logf, axis=0)
+            pm.Deterministic("logp_t", logp_t)
+            # T: reaction-indicator part alone (0 in mode 'none')
+            pm.Deterministic("logp_r_t", pm.math.logsumexp(
+                logWr + 0.0 * logf, axis=0))
+            pm.Potential("obs", tt.sum(self.train_mask * logp_t))
+        return model
+
+
+class GaussianChangepoint1D(_StaticEmissionChangepoint1D):
+    """One Gaussian per state."""
+
+    def _emission_logp(self, x):
+        S = self.n_states
+        init = np.array([np.mean(c)
+                        for c in np.array_split(self.data_valid, S)])
+        mu = pm.Normal("mu", mu=init, sigma=2.0, shape=S)
+        sigma = pm.HalfNormal("sigma", 1.0, shape=S)
+        self._cdf_fn = lambda c: _normal_cdf(c, mu, sigma)
+        self._sf_fn = lambda c: _normal_sf(c, mu, sigma)
+        return _normal_logpdf(x, mu[:, None], sigma[:, None])
+
+
+class GaussianMixtureChangepoint1D(_StaticEmissionChangepoint1D):
+    """Each state emits its own n_components-Gaussian mixture."""
+
+    def __init__(self, data_array, n_states, n_components=3, **kwargs):
+        super().__init__(data_array, n_states, **kwargs)
+        self.n_components = int(n_components)
+
+    def _emission_logp(self, x):
+        S, M = self.n_states, self.n_components
+        q = np.quantile(self.data_valid, (np.arange(M) + 0.5) / M)
+        mu = pm.Normal("mu", mu=0.0, sigma=2.0, shape=(S, M),
+                       transform=ordered, initval=np.tile(q, (S, 1)))
+        sigma = pm.HalfNormal("sigma", 1.0, shape=(S, M),
+                              initval=np.full((S, M), 0.5))
+        w = pm.Dirichlet("w", a=np.ones(M), shape=(S, M))
+        self._cdf_fn = lambda c: tt.sum(w * _normal_cdf(c, mu, sigma), axis=1)
+        self._sf_fn = lambda c: tt.sum(w * _normal_sf(c, mu, sigma), axis=1)
+        comp = tt.log(w[:, :, None]) + _normal_logpdf(x[:, None, :],
+                                                      # S x M x T
+                                                      mu[:, :, None], sigma[:, :, None])
+        return pm.math.logsumexp(comp, axis=1)
+
+
+class DirichletMixtureChangepoint1D(_StaticEmissionChangepoint1D):
+    """max_components shared Gaussian components; state-specific weights pi_s ~ Dirichlet(alpha * beta) with beta a stick-breaking (GEM) draw,
+    i.e. a truncated hierarchical Dirichlet process over states.  Components unused by a state get ~0 weight there; components unused by every state get beta ~ 0."""
+
+    def __init__(self, data_array, n_states, max_components=6, **kwargs):
+        super().__init__(data_array, n_states, **kwargs)
+        self.max_components = int(max_components)
+
+    def _emission_logp(self, x):
+        S, M = self.n_states, self.max_components
+        q = np.quantile(self.data_valid, (np.arange(M) + 0.5) / M)
+        mu = pm.Normal("mu", mu=0.0, sigma=2.0, shape=M,
+                       transform=ordered, initval=q)
+        sigma = pm.HalfNormal("sigma", 1.0, shape=M, initval=np.full(M, 0.5))
+        # global concentration
+        gamma = pm.Gamma("gamma", 2.0, 1.0)
+        v = pm.Beta("v", 1.0, gamma, shape=M)
+        beta_raw = stick_breaking(v)
+        # global component popularity
+        beta = pm.Deterministic("beta", beta_raw / beta_raw.sum())
+        # state-level concentration
+        alpha = pm.Gamma("alpha", 2.0, 0.5)
+        w = pm.Dirichlet("w", a=alpha * beta + 1e-3, shape=(S, M))
+        self._cdf_fn = lambda c: tt.sum(
+            w * _normal_cdf(c, mu[None, :], sigma[None, :]), axis=1)
+        self._sf_fn = lambda c: tt.sum(
+            w * _normal_sf(c, mu[None, :], sigma[None, :]), axis=1)
+        comp = tt.log(w[:, :, None] + 1e-300) + _normal_logpdf(x[:, None, :],
+                                                               # S x M x T
+                                                               mu[None, :, None], sigma[None, :, None])
+        return pm.math.logsumexp(comp, axis=1)
+
+
+def gaussian_changepoint_1d(data_array, n_states, **kwargs):
+    """Wrapper function for backward compatibility"""
+    return GaussianChangepoint1D(data_array, n_states, **kwargs).generate_model()
+
+
+def gaussian_mixture_changepoint_1d(data_array, n_states, **kwargs):
+    """Wrapper function for backward compatibility"""
+    return GaussianMixtureChangepoint1D(
+        data_array, n_states, **kwargs).generate_model()
+
+
+def dirichlet_mixture_changepoint_1d(data_array, n_states, **kwargs):
+    """Wrapper function for backward compatibility"""
+    return DirichletMixtureChangepoint1D(
+        data_array, n_states, **kwargs).generate_model()
 
 
 def extract_inferred_values(trace):
