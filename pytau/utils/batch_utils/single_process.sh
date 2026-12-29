@@ -2,7 +2,7 @@
 # =======================
 export OMP_NUM_THREADS=1
 
-# Set theano compiledir for this run
+# Set pytensor compiledir for this run
 # ==================================
 
 # Get local directory
@@ -13,7 +13,7 @@ JOBBASE=$(basename $1)
 # Take off extension
 JOBID=${JOBBASE%.*}
 
-export THEANO_FLAGS="base_compiledir=${DIR}/parallel_temp/temp_compile_dir/${JOBID}/.theano"
+export PYTENSOR_FLAGS="base_compiledir=${DIR}/parallel_temp/temp_compile_dir/${JOBID}/.pytensor"
 
 # Run fit
 # =======
