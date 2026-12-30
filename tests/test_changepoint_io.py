@@ -375,5 +375,33 @@ class TestDatabaseHandler(unittest.TestCase):
         mock_to_csv.assert_called_once()
 
 
+def test_inference_kwargs(tmp_path):
+    """They reach the inference function and add no database columns"""
+    handler = FitHandler.__new__(FitHandler)
+    handler.set_model_params(3, 10, 5, {}, inference_kwargs={"tau_tol": 0.25})
+    handler.model, handler.preprocessed_data = "model", None
+    seen = {}
+
+    def fake_fit(model, fit, samples, **kwargs):
+        seen.update(kwargs)
+        return 1, 2, 3, 4, 5
+
+    handler.inference_func = fake_fit
+    handler.run_inference()
+    assert seen == {"tau_tol": 0.25}
+
+    database = DatabaseHandler()
+    database.model_database_path = str(tmp_path / "db.csv")
+    for extra in [{}, {"inference_kwargs": seen}]:
+        row = {"model": {"model_kwargs": {},
+                         "inference_func_name": "advi_fit", **extra}}
+        database.aggregate_metadata = lambda: row
+        database.write_to_database()
+    with open(database.model_database_path) as f:
+        lines = f.read().splitlines()
+    assert len({line.count(",") for line in lines[:2]}) == 1
+    assert "advi_fit {'tau_tol': 0.25}" in lines[2]
+
+
 if __name__ == '__main__':
     unittest.main()
