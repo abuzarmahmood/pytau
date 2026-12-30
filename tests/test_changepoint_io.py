@@ -393,7 +393,8 @@ def test_inference_kwargs(tmp_path):
     database = DatabaseHandler()
     database.model_database_path = str(tmp_path / "db.csv")
     for extra in [{}, {"inference_kwargs": seen}]:
-        row = {"model": {"model_kwargs": {}, "inference_func_name": "advi_fit", **extra}}
+        row = {"model": {"model_kwargs": {},
+                         "inference_func_name": "advi_fit", **extra}}
         database.aggregate_metadata = lambda: row
         database.write_to_database()
     with open(database.model_database_path) as f:
