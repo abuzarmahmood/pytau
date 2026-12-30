@@ -160,7 +160,8 @@ class FitHandler:
             # Load json and save dict
             pass
 
-    def set_model_params(self, states, fit, samples, model_kwargs=None, file_path=None):
+    def set_model_params(self, states, fit, samples, model_kwargs=None, file_path=None,
+                         inference_kwargs=None):
         """Load given params as "model_params" attribute
 
         Args:
@@ -170,6 +171,9 @@ class FitHandler:
             model_kwargs (dict) : Additional paramters for model
             file_path (str, optional): Path to json file containing
                     preprocess parameters. Defaults to None.
+            inference_kwargs (dict, optional): Extra arguments for the inference
+                    function, e.g. {"tau_tol": 0.25} or {"mean_field": True}
+                    for advi_fit. Saved with the fit's metadata.
         """
 
         if file_path is None:
@@ -179,6 +183,8 @@ class FitHandler:
                     [states, fit, samples, model_kwargs],
                 )
             )
+            if inference_kwargs:
+                model_params_dict["inference_kwargs"] = inference_kwargs
             self.model_params = model_params_dict
             print("Set model params to: {}".format(model_params_dict))
 
@@ -337,7 +343,8 @@ class FitHandler:
         print(
             "Running inference, inference func: " f"<{self.inference_func.__name__}>")
         temp_outs = self.inference_func(
-            self.model, self.model_params["fit"], self.model_params["samples"]
+            self.model, self.model_params["fit"], self.model_params["samples"],
+            **self.model_params.get("inference_kwargs", {}),
         )
         varnames = ["model", "approx", "lambda", "tau", "data"]
         self.inference_outs = dict(zip(varnames, temp_outs))
@@ -665,6 +672,12 @@ class DatabaseHandler:
         agg_metadata["model"]["model_kwargs"] = str(
             agg_metadata["model"]["model_kwargs"])
         flat_metadata = pd.json_normalize(agg_metadata)
+        inference_kwargs = agg_metadata["model"].get("inference_kwargs")
+        if inference_kwargs:
+            # Rows are appended without a header, so no new columns are allowed
+            flat_metadata = flat_metadata.drop(columns=flat_metadata.filter(
+                like="model.inference_kwargs").columns)
+            flat_metadata["model.inference_func_name"] += f" {inference_kwargs}"
         if not os.path.isfile(self.model_database_path):
             flat_metadata.to_csv(self.model_database_path, mode="a")
         else:

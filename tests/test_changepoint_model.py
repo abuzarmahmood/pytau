@@ -11,6 +11,7 @@ from pytau.changepoint_model import (
     AllTastePoissonVarsigFixed,
     CategoricalChangepoint2D,
     ChangepointModel,
+    CheckTauConvergence,
     GaussianChangepointMean2D,
     GaussianChangepointMeanDirichlet,
     GaussianChangepointMeanVar2D,
@@ -31,6 +32,7 @@ from pytau.changepoint_model import (
     gen_test_array,
     random_walk_changepoint_mean_var_1d,
     random_walk_changepoint_participation_1d,
+    single_taste_poisson,
 )
 
 
@@ -169,14 +171,38 @@ def test_extract_inferred_values():
 
 
 @pytest.mark.slow
-def test_advi_fit():
-    """Test the advi_fit function."""
-    # This is a more complex test that would require mocking PyMC3
-    # For now, we'll just check that the function exists and is callable
-    assert callable(advi_fit)
+def _stop_iteration(taus):
+    """Check at which CheckTauConvergence stops on a sequence of tau, or None"""
+    callback = CheckTauConvergence(None, tolerance=0.25, window=1)
+    values = iter(taus)
+    callback._get_tau = lambda: next(values)
+    for i in range(1, len(taus) + 1):
+        try:
+            callback(None, [0] * i, i)
+        except StopIteration:
+            return i
+    return None
 
-    # Skip actual testing as it would require a full PyMC3 model
-    pytest.skip("Full testing of advi_fit requires a PyMC3 model")
+
+def test_tau_convergence_rule():
+    moving = [np.full((5, 2), float(i)) for i in range(10)]
+    assert _stop_iteration(moving) is None
+    assert _stop_iteration(moving + [moving[-1]] * 3) == 12
+    one_slow = [m.copy() for m in moving]
+    for tau in one_slow[1:]:
+        tau[1:] = 0  # 2 of 10 changepoints still moving: above the 95th percentile
+    assert _stop_iteration(one_slow) is None
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("mean_field", [False, True])
+def test_advi_fit(mean_field):
+    model = single_taste_poisson(np.random.poisson(2, (4, 3, 20)), 2)
+    _, approx, lambda_stack, tau, _ = advi_fit(
+        model, fit=30000, samples=10, tau_tol=1e9, mean_field=mean_field)
+    assert len(approx.hist) < 30000  # a huge tolerance must stop early
+    assert lambda_stack.shape == (3, 10, 2)
+    assert tau.shape == (40, 1)  # (draws * trials, n_states - 1)
 
 
 @pytest.mark.slow

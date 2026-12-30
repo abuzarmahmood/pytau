@@ -12,6 +12,7 @@ import numpy as np
 # Import
 ########################################
 import pymc as pm
+import pytensor
 import pytensor.tensor as tt
 from pymc.variational.callbacks import CheckParametersConvergence
 from tqdm import tqdm
@@ -2771,13 +2772,53 @@ def dpp_fit(model, n_chains=24, n_cores=1, tune=500, draws=500, use_numpyro=Fals
     return dpp_trace
 
 
-def advi_fit(model, fit, samples, convergence_tol=None):
+class CheckTauConvergence(pm.callbacks.Callback):
+    """Stop ADVI when the changepoint estimates stop moving
+
+    Every `window` iterations, `tau` is evaluated at the mean of the
+    approximation. Fitting stops once 95% of changepoints have moved by less
+    than `tolerance` (in time bins) since the last check, `patience` times in
+    a row.
+    """
+
+    def __init__(self, tau, tolerance=0.25, window=5000, patience=2):
+        self.tau = tau
+        self.tolerance = tolerance
+        self.window = window
+        self.patience = patience
+        self._get_tau = None
+        self._previous = None
+        self._count = 0
+
+    def __call__(self, approx, losses, i):
+        if len(losses) % self.window:
+            return
+        if self._get_tau is None:
+            self._get_tau = pytensor.function(
+                [], approx.sample_node(self.tau, deterministic=True))
+        current = self._get_tau()
+        if self._previous is not None:
+            moved = np.percentile(np.abs(current - self._previous), 95)
+            self._count = self._count + 1 if moved < self.tolerance else 0
+        self._previous = current
+        if self._count >= self.patience:
+            raise StopIteration(f"Changepoints converged at iteration {i}")
+
+
+def advi_fit(model, fit, samples, convergence_tol=None, tau_tol=None, mean_field=False):
     """Convenience function to perform ADVI fit on model
 
     Args:
         model (pymc model): model object to run inference on
         fit (int): Number of iterationst to fit the model for
         samples (int): Number of samples to draw from fitted model
+        convergence_tol (float, optional): Stop when the largest relative
+            parameter change falls below this (PyMC's CheckParametersConvergence).
+        tau_tol (float, optional): Stop when the changepoints stop moving (see
+            CheckTauConvergence), in time bins. `fit` is then the maximum
+            number of iterations. 0.25 worked well for single-taste data.
+        mean_field (bool, optional): Use mean-field instead of full-rank ADVI.
+            Faster, but ignores posterior correlations.
 
     Returns:
         model: original model on which inference was run,
@@ -2787,14 +2828,16 @@ def advi_fit(model, fit, samples, convergence_tol=None):
         model.obs.observations: processed array on which fit was run
     """
 
+    callbacks = []
     if convergence_tol is not None:
-        callbacks = [pm.callbacks.CheckParametersConvergence(
-            tolerance=convergence_tol)]
+        callbacks.append(pm.callbacks.CheckParametersConvergence(
+            tolerance=convergence_tol))
         print("Using convergence callback with tolerance:", convergence_tol)
-    else:
-        callbacks = None
+    if tau_tol is not None:
+        callbacks.append(CheckTauConvergence(model["tau"], tolerance=tau_tol))
+        print("Using changepoint convergence callback with tolerance:", tau_tol)
     with model:
-        inference = pm.ADVI("full-rank")
+        inference = pm.ADVI() if mean_field else pm.FullRankADVI()
         approx = pm.fit(n=fit, method=inference, callbacks=callbacks)
 
         # Check for inf/nan values in ELBO history

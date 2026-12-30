@@ -30,42 +30,38 @@ Automatic Differentiation Variational Inference (ADVI) provides fast approximate
 from pytau.changepoint_model import advi_fit
 
 # Fit model using ADVI
-model, approx = advi_fit(
+model, approx, lambda_stack, tau_samples, _ = advi_fit(
     model,
-    fit=10000,           # Number of optimization iterations
-    samples=5000,        # Number of samples to draw from approximation
-    convergence_tol=0.01 # Convergence tolerance
+    fit=100000,    # Maximum number of optimization iterations
+    samples=5000,  # Number of samples to draw from approximation
+    tau_tol=0.25,  # Stop early once the changepoints stop moving
 )
-
-# Draw samples from the approximation
-trace = approx.sample(draws=5000)
 ```
 
 ### Parameters
 
-- **fit**: Number of ADVI iterations (default: 10000)
-  - More iterations = better approximation but slower
-  - Monitor ELBO to check convergence
+- **fit**: Number of ADVI iterations. With `tau_tol`, this is the maximum.
+- **samples**: Number of samples to draw from the fitted approximation
+- **tau_tol** (default: off): Every 5000 iterations, the changepoints are
+  evaluated at the mean of the approximation. Fitting stops after 95% of them
+  have moved by less than `tau_tol` time bins twice in a row. 0.25 worked well
+  for single-taste data with the changepoints initialised evenly spaced.
+- **convergence_tol** (default: off): PyMC's `CheckParametersConvergence`, which
+  uses the largest relative change over all variational parameters. A single
+  unimportant parameter can keep it from triggering, so prefer `tau_tol`.
+- **mean_field** (default: False): Use mean-field ADVI (see below).
 
-- **samples**: Number of samples to draw (default: 5000)
-  - More samples = better posterior estimates
-  - Typically 1000-10000 is sufficient
+With `FitHandler`, pass these through
+`set_model_params(..., inference_kwargs={"tau_tol": 0.25})`. Do not mix fits made
+with different settings in one analysis.
 
-- **convergence_tol**: Relative change in ELBO for convergence (default: 0.01)
-  - Smaller values = stricter convergence
-  - 0.001-0.01 is typical
+### Full-Rank and Mean-Field ADVI
 
-### Full-Rank ADVI
-
-PyTau uses full-rank ADVI by default, which models correlations between parameters:
-
-```python
-# Full-rank ADVI (default)
-model, approx = advi_fit(model, fit=10000)
-
-# The approximation captures parameter correlations
-# Better approximation quality than mean-field ADVI
-```
+`advi_fit` uses full-rank ADVI by default, which models correlations between
+parameters. `mean_field=True` ignores them. It runs faster and needs fewer
+iterations; on simulated single-taste data its changepoint error matched
+full-rank, with slightly narrower intervals. Check this on your own model
+before relying on it.
 
 ### Monitoring Convergence
 
